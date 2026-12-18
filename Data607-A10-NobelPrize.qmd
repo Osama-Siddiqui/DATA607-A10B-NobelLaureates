@@ -1,0 +1,766 @@
+---
+title: "Exploring Nobel Prize Data"
+subtitle: "Assignment 10B"
+author: "Osama Siddiqui"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    code-tools: true
+execute:
+  warning: false
+  message: false
+---
+
+## Introduction
+
+For this assignment, I will use the Nobel Prize API to retrieve JSON data and explore historical trends among Nobel Prize laureates. The analysis will focus on geographical distribution, gender representation, age at the time of receiving an award, and international institutional affiliations.
+
+The JSON data will be transformed into tidy data frames using R to answer four research questions.
+
+```{r}
+library(httr)
+library(jsonlite)
+library(tidyverse)
+library(lubridate)
+library(knitr)
+```
+
+## Data Acquisition
+
+getting sample data
+
+```{r}
+api_url <- "https://api.nobelprize.org/2.1/laureates"
+
+response <- httr::GET(
+  api_url,
+  query = list(
+    offset = 0,
+    limit = 5
+  )
+)
+
+httr::stop_for_status(response)
+
+nobel_json <- jsonlite::fromJSON(
+  httr::content(
+    response,
+    as = "text",
+    encoding = "UTF-8"
+  ),
+  flatten = TRUE
+)
+
+names(nobel_json)
+```
+
+Inspecting retrieved data
+
+```{r}
+laureates_sample <- nobel_json$laureates
+
+dim(laureates_sample)
+
+names(laureates_sample)
+
+str(laureates_sample, max.level = 2)
+```
+
+**Retrieving all Laureates**
+
+```{r}
+all_laureates <- list()
+
+offset <- 0
+limit <- 100
+
+repeat {
+  
+  response <- httr::GET(
+    api_url,
+    query = list(
+      offset = offset,
+      limit = limit
+    )
+  )
+  
+  httr::stop_for_status(response)
+  
+  page_json <- jsonlite::fromJSON(
+    httr::content(
+      response,
+      as = "text",
+      encoding = "UTF-8"
+    ),
+    flatten = TRUE
+  )
+  
+  batch <- page_json$laureates
+  
+  if (is.null(batch) || nrow(batch) == 0) {
+    break
+  }
+  
+  all_laureates[[length(all_laureates) + 1]] <- batch
+  
+  if (nrow(batch) < limit) {
+    break
+  }
+  
+  offset <- offset + limit
+  
+  Sys.sleep(0.5)
+}
+
+laureates_raw <- bind_rows(all_laureates)
+```
+
+inspect the data
+
+```{r}
+dim(laureates_raw)
+
+n_distinct(laureates_raw$id)
+
+sum(duplicated(laureates_raw$id))
+
+table(laureates_raw$gender, useNA = "ifany")
+```
+
+```{r}
+names(laureates_raw$nobelPrizes[[1]])
+
+str(
+  laureates_raw$nobelPrizes[[1]],
+  max.level = 2
+)
+```
+
+reason for non-gendered recipients
+
+```{r}
+names(laureates_raw)[
+  grepl("org", names(laureates_raw), ignore.case = TRUE)
+]
+```
+
+```{r}
+laureates_raw %>%
+  filter(is.na(gender)) %>%
+  select(id, knownName.en, any_of("orgName.en")) %>%
+  head(10)
+```
+
+## Data Transformation and Cleaning
+
+The original JSON dataset contains 1,028 unique recipient records and 110 variables. Since many of these variables are not relevant to the research questions, I will select the necessary fields and transform the nested award and affiliation records into separate tidy data frames.
+
+```{r}
+laureates_clean <- laureates_raw %>%
+  transmute(
+    laureate_id = id,
+    laureate_name = knownName.en,
+    gender = gender,
+    birth_date = birth.date,
+    birth_year = as.integer(birth.year),
+    birth_country_original = birth.place.country.en,
+    birth_country = birth.place.countryNow.en,
+    birth_continent = birth.place.continent.en
+  ) %>%
+  filter(gender %in% c("male", "female"))
+standardize_country <- function(country) {
+  case_when(
+    country %in% c(
+      "Scotland", "England", "Wales", "Northern Ireland"
+    ) ~ "United Kingdom",
+    country == "the Netherlands" ~ "Netherlands",
+    TRUE ~ country
+  )
+}
+
+laureates_clean <- laureates_clean %>%
+  mutate(
+    birth_country = standardize_country(birth_country)
+  )
+
+
+dim(laureates_clean)
+
+head(laureates_clean)
+```
+
+tidy awards data frame
+
+```{r}
+awards_clean <- laureates_raw %>%
+  select(id, nobelPrizes) %>%
+  unnest(nobelPrizes) %>%
+  transmute(
+    laureate_id = id,
+    award_year = as.integer(awardYear),
+    award_date = dateAwarded,
+    category = category.en,
+    portion = portion,
+    prize_status = prizeStatus,
+    affiliations = affiliations
+  )
+
+dim(awards_clean)
+
+table(awards_clean$category)
+
+table(awards_clean$prize_status)
+```
+
+institutional affiliations
+
+```{r}
+names(laureates_raw$nobelPrizes[[1]]$affiliations[[1]])
+
+str(
+  laureates_raw$nobelPrizes[[1]]$affiliations[[1]],
+  max.level = 2
+)
+```
+
+**Data summary**
+
+| Metric                        | Count |
+|-------------------------------|-------|
+| Unique recipient records      | 1,028 |
+| Individual laureates          | 1,000 |
+| Male laureates                | 931   |
+| Female laureates              | 69    |
+| Records without gender        | 28    |
+| Total recipient-award records | 1,036 |
+| Awards received               | 1,033 |
+| Awards declined               | 2     |
+| Awards with restricted status | 1     |
+| Duplicate laureate IDs        | 0     |
+
+**Institutional affiliations data frame**
+
+```{r}
+affiliations_clean <- awards_clean %>%
+  select(
+    laureate_id,
+    award_year,
+    category,
+    affiliations
+  ) %>%
+  unnest(affiliations) %>%
+  transmute(
+    laureate_id,
+    award_year,
+    category,
+    institution = name.en,
+    affiliation_city = city.en,
+    affiliation_country_original = country.en,
+    affiliation_country = countryNow.en
+  ) %>%
+  distinct()
+
+affiliations_clean <- affiliations_clean %>%
+  mutate(
+    affiliation_country = standardize_country(affiliation_country)
+  )
+
+dim(affiliations_clean)
+
+head(affiliations_clean)
+```
+
+Country names were standardized in both data frames to prevent false international classifications, including Scotland and other UK constituent countries, and the Netherlands.
+
+**Match Laureates with awards**
+
+```{r}
+laureate_awards <- laureates_clean %>%
+  inner_join(
+    awards_clean %>% select(-affiliations),
+    by = "laureate_id"
+  ) %>%
+  mutate(
+    decade = (award_year %/% 10) * 10,
+    age_at_award = award_year - birth_year
+  )
+
+dim(laureate_awards)
+
+summary(laureate_awards$age_at_award)
+```
+
+## Data Analysis
+
+## Question 1: Which countries have produced the most Nobel laureates based on birthplace?
+
+I will examine the geographical distribution of Nobel laureates based on their country of birth. I will use present-day country names to account for historical changes in geographical boundaries and country names.
+
+### Summary table
+
+```{r}
+birth_country_summary <- laureates_clean %>%
+  filter(
+    !is.na(birth_country),
+    birth_country != ""
+  ) %>%
+  group_by(birth_country) %>%
+  summarise(
+    total_laureates = n_distinct(laureate_id),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(total_laureates))
+
+top_birth_countries <- birth_country_summary %>%
+  slice_head(n = 10)
+
+knitr::kable(
+  top_birth_countries,
+  col.names = c("Birth Country", "Total Laureates"),
+  caption = "Top 10 Countries by Nobel Laureate Birthplace"
+)
+```
+
+### Top 10 Laureate Birth Countries
+
+```{r}
+ggplot(
+  top_birth_countries,
+  aes(
+    x = reorder(birth_country, total_laureates),
+    y = total_laureates
+  )
+) +
+  geom_col(fill = "steelblue") +
+  geom_text(
+    aes(label = total_laureates),
+    hjust = -0.2
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.15))
+  ) +
+  labs(
+    title = "Top 10 Nobel Laureate Birth Countries",
+    subtitle = "Based on present-day country boundaries",
+    x = "Birth Country",
+    y = "Number of Laureates"
+  ) +
+  theme_minimal()
+```
+
+Checking for exclusions
+
+```{r}
+laureates_clean %>%
+  summarise(
+    total_individuals = n(),
+    missing_birth_country = sum(
+      is.na(birth_country) | birth_country == ""
+    )
+  )
+```
+
+### Findings
+
+The leading birth country is `r top_birth_countries$birth_country[1]`, with `r top_birth_countries$total_laureates[1]` recipients, followed by `r top_birth_countries$birth_country[2]` (`r top_birth_countries$total_laureates[2]`) and `r top_birth_countries$birth_country[3]` (`r top_birth_countries$total_laureates[3]`). The leading country accounts for `r round(100 * top_birth_countries$total_laureates[1] / nrow(laureates_clean), 1)`% of all individual laureates in the dataset.
+
+These results are based on birthplace rather than citizenship or the country where the laureate conducted their research.
+
+## Question 2: How has female representation among Nobel laureates changed over the decades?
+
+I will examine how female representation among Nobel Prize recipients has changed over time. Since the total number of awards varies by decade, I will calculate both the number and percentage of female recipients.
+
+### Gender distribution by decade
+
+```{r}
+gender_by_decade <- laureate_awards %>%
+  group_by(decade) %>%
+  summarise(
+    total_awards = n(),
+    male_awards = sum(gender == "male"),
+    female_awards = sum(gender == "female"),
+    female_percentage = round(
+      female_awards / total_awards * 100, 2
+    ),
+    .groups = "drop"
+  ) %>%
+  arrange(decade)
+
+knitr::kable(
+  gender_by_decade,
+  col.names = c(
+    "Decade",
+    "Total Awards",
+    "Male Recipients",
+    "Female Recipients",
+    "Female Percentage (%)"
+  ),
+  caption = "Gender Representation by Decade"
+)
+```
+
+### Female representation over time
+
+```{r}
+ggplot(
+  gender_by_decade,
+  aes(x = decade, y = female_percentage)
+) +
+  geom_line(
+    color = "steelblue",
+    linewidth = 1
+  ) +
+  geom_point(
+    color = "steelblue",
+    size = 3
+  ) +
+  geom_text(
+    aes(label = paste0(female_percentage, "%")),
+    vjust = -1,
+    size = 3
+  ) +
+  scale_x_continuous(
+    breaks = gender_by_decade$decade
+  ) +
+  scale_y_continuous(
+    labels = scales::label_percent(scale = 1),
+    expand = expansion(mult = c(0.05, 0.2))
+  ) +
+  labs(
+    title = "Female Representation Among Nobel Laureates",
+    subtitle = "Percentage of individual recipient-award records by decade",
+    x = "Decade",
+    y = "Female Representation"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+**Overall female representation**
+
+```{r}
+laureates_clean %>%
+  count(gender) %>%
+  mutate(
+    percentage = round(n / sum(n) * 100, 2)
+  )
+```
+
+### Findings
+
+Female representation among Nobel Prize recipients has generally increased over time. One interesting observation is that no women were awarded a Nobel Prize during the 1950s, despite there being 71 individual recipient-award records during that decade.
+
+Beginning in the 1990s, female representation increased from 6.93% to 9.24% in the 2000s, 11.1% in the 2010s, and 19.5% in the 2020s.
+
+Although the 2020s are not yet complete, they already have the highest number and percentage of female recipients in the dataset. While these findings demonstrate an increase in female representation, the data alone cannot explain the underlying causes of historical gender disparities.
+
+### Historical Context: Absence of Female Laureates in the 1950s
+
+#### 1948-1962 an entire generation!
+
+One surprising finding was that no women received a Nobel Prize during the 1950s, despite receiving awards in earlier decades. Historical research suggests that gender discrimination, limited academic opportunities, and a male-dominated nomination process may have contributed to this disparity.
+
+Another possible factor is the *Matilda Effect*, where women's scientific contributions were overlooked or credited to male colleagues. However, women continued to be nominated during the 1950s. Further research into nomination records and selection decisions would be necessary to explain this particular gap.
+
+While the data confirms the gender disparity, it does not establish its underlying causes.
+
+## Question 3: Which Nobel Prize category has the youngest laureates on average?
+
+I will compare the average age of Nobel Prize recipients across the six prize categories. Age will be estimated by subtracting the recipient's birth year from their award year.
+
+### Age statistics by category
+
+```{r}
+age_by_category <- laureate_awards %>%
+  filter(!is.na(age_at_award)) %>%
+  group_by(category) %>%
+  summarise(
+    total_recipients = n(),
+    average_age = round(mean(age_at_award), 2),
+    median_age = median(age_at_award),
+    youngest_age = min(age_at_award),
+    oldest_age = max(age_at_award),
+    .groups = "drop"
+  ) %>%
+  arrange(average_age)
+
+knitr::kable(
+  age_by_category,
+  col.names = c(
+    "Category",
+    "Recipient-Award Records",
+    "Average Age",
+    "Median Age",
+    "Youngest Age",
+    "Oldest Age"
+  ),
+  caption = "Age Statistics by Nobel Prize Category"
+)
+```
+
+### Average age by category
+
+```{r}
+ggplot(
+  age_by_category,
+  aes(
+    x = reorder(category, -average_age),
+    y = average_age
+  )
+) +
+  geom_col(fill = "steelblue") +
+  geom_text(
+    aes(label = average_age),
+    hjust = -0.2
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.15))
+  ) +
+  labs(
+    title = "Average Age of Nobel Laureates by Category",
+    x = "Nobel Prize Category",
+    y = "Average Age"
+  ) +
+  theme_minimal()
+```
+
+### Age distributions
+
+```{r}
+ggplot(
+  laureate_awards %>%
+    filter(!is.na(age_at_award)),
+  aes(
+    x = reorder(category, age_at_award, FUN = median),
+    y = age_at_award
+  )
+) +
+  geom_boxplot(fill = "lightblue") +
+  coord_flip() +
+  labs(
+    title = "Age Distribution by Nobel Prize Category",
+    x = "Nobel Prize Category",
+    y = "Age at Award"
+  ) +
+  theme_minimal()
+```
+
+### Youngest and Oldest Laureates
+
+```{r}
+youngest_laureates <- laureate_awards %>%
+  select(
+    laureate_name,
+    category,
+    award_year,
+    birth_year,
+    age_at_award
+  ) %>%
+  arrange(age_at_award) %>%
+  slice_head(n = 5)
+
+knitr::kable(
+  youngest_laureates,
+  caption = "Five Youngest Nobel Laureates"
+)
+```
+
+```{r}
+oldest_laureates <- laureate_awards %>%
+  select(
+    laureate_name,
+    category,
+    award_year,
+    birth_year,
+    age_at_award
+  ) %>%
+  arrange(desc(age_at_award)) %>%
+  slice_head(n = 5)
+
+knitr::kable(
+  oldest_laureates,
+  caption = "Five Oldest Nobel Laureates"
+)
+```
+
+### Findings
+
+Physics has the youngest laureates on average at 57.8 years, while Economic Sciences has the oldest at 67.2 years, a difference of 9.4 years.
+
+The youngest recipient was Malala Yousafzai, who received the Peace Prize at age 17, while the oldest was John B. Goodenough, who received the Chemistry Prize at an estimated age of 97.
+
+An important consideration is that the Peace Prize recognizes advocacy and humanitarian contributions, whereas scientific prizes generally recognize research and discoveries that may require decades of work and validation. Therefore, differences in award criteria should be considered when comparing recipients' ages across categories.
+
+The dataset establishes these age differences but does not explain their underlying causes.
+
+## Question 4: Which birth countries have the most laureates affiliated with institutions in another country at the time of their award?
+
+I will compare each laureate's country of birth with the country of their institutional affiliation at the time of receiving the Nobel Prize. This will help identify patterns of international academic and professional affiliation.
+
+Join data frames
+
+```{r}
+international_affiliations <- laureates_clean %>%
+  inner_join(
+    affiliations_clean,
+    by = "laureate_id"
+  ) %>%
+  filter(
+    !is.na(birth_country),
+    !is.na(affiliation_country),
+    birth_country != "",
+    affiliation_country != ""
+  ) %>%
+  mutate(
+    international = birth_country != affiliation_country
+  )
+
+dim(international_affiliations)
+
+head(international_affiliations)
+```
+
+**International affiliation by birth country**
+
+```{r}
+international_summary <- international_affiliations %>%
+  filter(international == TRUE) %>%
+  group_by(birth_country) %>%
+  summarise(
+    total_laureates = n_distinct(laureate_id),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(total_laureates))
+
+top_international <- international_summary %>%
+  slice_head(n = 10)
+
+knitr::kable(
+  top_international,
+  col.names = c(
+    "Birth Country",
+    "Internationally Affiliated Laureates"
+  ),
+  caption = "Top 10 Birth Countries by International Affiliation"
+)
+```
+
+**Visualization**
+
+```{r}
+ggplot(
+  top_international,
+  aes(
+    x = reorder(birth_country, total_laureates),
+    y = total_laureates
+  )
+) +
+  geom_col(fill = "steelblue") +
+  geom_text(
+    aes(label = total_laureates),
+    hjust = -0.2
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.15))
+  ) +
+  labs(
+    title = "Nobel Laureates with International Affiliations",
+    subtitle = "Institutional country differs from country of birth",
+    x = "Birth Country",
+    y = "Number of Laureates"
+  ) +
+  theme_minimal()
+```
+
+**Identify the most common international affiliation destinations**
+
+```{r}
+international_destinations <- international_affiliations %>%
+  filter(international == TRUE) %>%
+  group_by(affiliation_country) %>%
+  summarise(
+    total_laureates = n_distinct(laureate_id),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(total_laureates)) %>%
+  slice_head(n = 10)
+
+knitr::kable(
+  international_destinations,
+  col.names = c(
+    "Affiliation Country",
+    "Internationally Affiliated Laureates"
+  ),
+  caption = "Top International Affiliation Destinations"
+)
+```
+
+**Overall international affiliation percentage**
+
+```{r}
+international_affiliations %>%
+  group_by(laureate_id) %>%
+  summarise(
+    international = any(international),
+    .groups = "drop"
+  ) %>%
+  summarise(
+    total_laureates = n(),
+    international_laureates = sum(international),
+    international_percentage = round(
+      mean(international) * 100, 2
+    )
+  )
+```
+
+**Limitations:** Individuals without valid birthplace or affiliation information are excluded. An international affiliation does not necessarily indicate immigration, citizenship or permanent relocation. Individuals with multiple affiliations are classified as international if at least one affiliation is outside their birth country.
+
+### Findings
+
+Germany has the highest number of laureates affiliated with institutions outside their birth country (27), followed by the United Kingdom (26) and Poland (19).
+
+The United States is the leading international affiliation destination, with 143 laureates, followed by the United Kingdom (31) and Germany (26). American institutions account for more than four times as many internationally affiliated laureates as British institutions.
+
+These findings highlight the international role of American research institutions. However, institutional affiliation does not necessarily indicate immigration, citizenship, or permanent relocation.
+
+## Conclusion
+
+This project explored Nobel Prize data using a public JSON API to examine geographical distribution, gender representation, age at recognition, and international institutional affiliations.
+
+The analysis found that the United States leads in both the number of laureates born within the country and international institutional affiliations. Female representation has gradually increased, particularly since the 1990s. Physics has the youngest recipients on average, while Economic Sciences has the oldest.
+
+Through this assignment, I gained additional experience retrieving nested JSON data, handling API pagination, transforming data into tidy data frames, and joining multiple datasets to answer research questions.
+
+## Limitations
+
+- Age was estimated using birth year and award year rather than exact dates.
+
+- Historical country names and geographical boundaries required standardization.
+
+- Records with missing birthplace or institutional affiliation information were excluded from relevant analyses.
+
+- Organizations were excluded from individual demographic analyses.
+
+- Differences in award criteria across categories may affect age comparisons.
+
+- The analysis identifies historical patterns but does not establish causal relationships.
+
+## AI Acknowledgment
+
+ChatGPT was used to assist with this assignment, writing and troubleshooting R code, transforming nested JSON data, refining the written analysis. The code was executed locally in RStudio, and the findings were based on the resulting data.
+
+## References
+
+- Nobel Prize. [Nobel Prize API – Developer Zone](https://www.nobelprize.org/about/developer-zone-2/).
+- Nobel Prize. [Nobel Prize API v2.1 – Laureates Endpoint](https://api.nobelprize.org/2.1/laureates).
+- Nobel Prize. [Nobel Prizes Awarded to Women](https://www.nobelprize.org/prizes/lists/nobel-prize-awarded-women/).
+- Scientific American. [Are the Nobel Prizes Missing Female Scientists?](https://www.scientificamerican.com/article/are-the-nobel-prizes-missing-female-scientists/).
+- World Economic Forum. [Why More Women Don't Win Science Nobels](https://www.weforum.org/stories/education-and-skills/why-more-women-don-t-win-science-nobels).
+- Lunnemann, P., Jensen, M. H., & Jauffred, L. (2019). [Gender bias in Nobel prizes](https://www.nature.com/articles/s41599-019-0256-3).
